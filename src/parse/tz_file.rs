@@ -90,7 +90,21 @@ fn parse_footer(footer: &[u8], use_string_extensions: bool) -> Result<Option<Tra
         return Err(TzError::TzFile(TzFileError::InvalidFooter));
     }
 
-    if !tz_string.is_empty() { Ok(Some(parse_posix_tz(tz_string.as_bytes(), use_string_extensions)).transpose()?) } else { Ok(None) }
+    if tz_string.is_empty() {
+        Ok(None)
+    } else {
+        // tzdata ships version 2 files whose footer uses a TZ string extension from
+        // RFC 8536 section 3.3.1, such as the year-round DST form ",0/0,J365/25" with a
+        // 25:00 end time (Africa/Casablanca, Africa/El_Aaiun). Such a file does not
+        // follow section 4, which asks for version 3 when extensions are needed, so keep
+        // the version's own syntax first and fall back to the extensions below version 3.
+        let rule = match parse_posix_tz(tz_string.as_bytes(), use_string_extensions) {
+            Ok(rule) => rule,
+            Err(_) if !use_string_extensions => parse_posix_tz(tz_string.as_bytes(), true)?,
+            Err(err) => return Err(err),
+        };
+        Ok(Some(rule))
+    }
 }
 
 /// TZif data blocks
@@ -354,6 +368,39 @@ mod tests {
 
         assert_eq!(time_zone, time_zone_result);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_v2_file_with_year_round_dst_footer() -> Result<(), TzError> {
+        // Minimal data block: one time type (+00:00) and no transitions.
+        fn data_block(version: u8) -> Vec<u8> {
+            let mut data = Vec::new();
+            data.extend_from_slice(b"TZif");
+            data.push(version);
+            data.extend_from_slice(&[0u8; 15]); // reserved
+            data.extend_from_slice(&[0u8; 4]); // isutcnt
+            data.extend_from_slice(&[0u8; 4]); // isstdcnt
+            data.extend_from_slice(&[0u8; 4]); // leapcnt
+            data.extend_from_slice(&[0u8; 4]); // timecnt
+            data.extend_from_slice(&[0, 0, 0, 1]); // typecnt
+            data.extend_from_slice(&[0, 0, 0, 4]); // charcnt
+            data.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // utoff, isdst, designation index
+            data.extend_from_slice(b"+00\0");
+            data
+        }
+
+        // tzdata ships this footer for Africa/Casablanca and Africa/El_Aaiun: DST in
+        // effect all year, with an end time of 25:00 that is past the POSIX limit.
+        let mut bytes = data_block(b'2');
+        bytes.extend_from_slice(&data_block(b'2'));
+        bytes.extend_from_slice(b"\n<+00>0<+01>,0/0,J365/25\n");
+
+        let time_zone = parse_tz_file(&bytes)?;
+
+        // DST is in effect all year, so the offset is +01:00 in January and in June.
+        assert_eq!(time_zone.find_local_time_type(1704067200)?.ut_offset(), 3600);
+        assert_eq!(time_zone.find_local_time_type(1717200000)?.ut_offset(), 3600);
         Ok(())
     }
 }
